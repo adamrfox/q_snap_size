@@ -9,6 +9,7 @@ import time
 import os
 import stat
 import csv
+import platform
 from datetime import datetime
 from dateutil import tz
 import urllib3
@@ -18,6 +19,15 @@ import pprint
 pp = pprint.PrettyPrinter(indent=4)
 CREDS_FILE = os.path.expanduser("~/.config/q_snap_size/credentials.json")
 OLDEST_STEPS = [10, 25, 50, 75]
+SCRIPT_VERSION = "2026-12-15"
+DEBUG_FILE = 'debug.out'
+POST_RETRIES = 3
+RETRYABLE_STATUS = (429, 502, 503, 504)
+SECRET_PATTERNS = [
+    (re.compile(r'(Bearer\s+)[^\s\'",}]+', re.I), r'\1<redacted>'),
+    (re.compile(r'(["\']?(?:bearer_token|password|token)["\']?\s*[:=]\s*["\']?)[^\s\'",}]+', re.I), r'\1<redacted>'),
+    (re.compile(r'\b(?:session|access)-v\d+:[A-Za-z0-9+/=_.-]+'), '<redacted>'),
+]
 
 def usage():
     sys.stderr.write("Usage: q_snap_size.py [-hDvrG] [-c user[:password]] [-t token] [-f token_file] [-s size] [-u unit] [-o file] qumulo [path] ... [path]\n")
@@ -36,11 +46,50 @@ def usage():
     sys.stderr.write("path ... path : One or more path patterns to include (regex supported), space separated\n")
     exit(0)
 
+def redact(message):
+    # Never let tokens or passwords reach debug.out.
+    for pattern, repl in SECRET_PATTERNS:
+        message = pattern.sub(repl, message)
+    return(message)
+
+def dtrunc(content, limit=4000):
+    text = content.decode('utf-8', 'replace') if isinstance(content, bytes) else str(content)
+    if len(text) > limit:
+        return(text[:limit] + "... [truncated, " + str(len(text)) + " chars total]")
+    return(text)
+
 def dprint(message):
     if DEBUG:
-        dfh = open('debug.out', 'a')
-        dfh.write(message + "\n")
-        dfh.close()
+        with open(DEBUG_FILE, 'a') as dfh:
+            dfh.write(datetime.now().strftime('%Y-%m-%d %H:%M:%S') + " " + redact(message) + "\n")
+
+def dresponse(prefix, res, elapsed):
+    headers = {k: v for k, v in res.headers.items() if k.lower() not in ('set-cookie', 'authorization')}
+    dprint(prefix + " STATUS: " + str(res.status_code) + " " + str(res.reason) + " ELAPSED: " + "%.1fs" % elapsed +
+           " RESPONSE_BYTES: " + str(len(res.content)) + " HEADERS: " + str(headers))
+
+def debug_environment():
+    if not DEBUG:
+        return
+    dprint("=" * 30 + " q_snap_size " + SCRIPT_VERSION + " debug run " + "=" * 30)
+    dprint("PYTHON: " + sys.version.replace("\n", " ") + " PLATFORM: " + platform.platform() +
+           " REQUESTS: " + requests.__version__ + " SCRIPT: " + os.path.abspath(sys.argv[0]))
+    dprint("OPTIONS: " + str([(o, '<redacted>' if o in ('-t', '--token') else
+                               (a.split(':', 1)[0] + ':<redacted>' if o in ('-c', '--creds') and ':' in a else a))
+                              for o, a in optlist]) + " ARGS: " + str([qumulo] + paths))
+    dprint("SETTINGS: timeout=" + str(timeout) + "s calc_timeout=" + str(calc_timeout) + "s post_retries=" +
+           str(POST_RETRIES) + " group_report=" + str(GROUP_REPORT) + " unit=" + str(rep_unit or 'bytes'))
+
+def debug_cluster_version():
+    if not DEBUG:
+        return
+    try:
+        start = time.time()
+        res = requests.get('https://' + qumulo + '/api/v1/version', headers=auth, verify=False, timeout=timeout)
+        dresponse("CLUSTER_VERSION:", res, time.time() - start)
+        dprint("CLUSTER_VERSION: " + dtrunc(res.content))
+    except requests.exceptions.RequestException as e:
+        dprint("CLUSTER_VERSION: request failed: " + repr(e))
 
 def save_password(password):
     os.makedirs(os.path.dirname(CREDS_FILE), exist_ok=True)
@@ -70,9 +119,8 @@ def api_login(qumulo, user, password, token):
         payload = json.dumps(payload)
         autht = requests.post('https://' + qumulo + '/api/v1/session/login', headers=headers, data=payload,
                               verify=False, timeout=timeout)
-        dprint(str(autht.ok))
+        dprint("LOGIN: user=" + user + " STATUS: " + str(autht.status_code) + " " + str(autht.reason))
         auth = json.loads(autht.content.decode('utf-8'))
-        dprint(str(auth))
         if autht.ok:
             auth_headers = {'accept': 'application/json', 'Content-type': 'application/json', 'Authorization': 'Bearer ' + auth['bearer_token']}
             if not in_creds_file:
@@ -84,7 +132,7 @@ def api_login(qumulo, user, password, token):
             exit(2)
     else:
         auth_headers = {'accept': 'application/json', 'Content-type': 'application/json', 'Authorization': 'Bearer ' + token}
-    dprint("AUTH_HEADERS: " + str(auth_headers))
+    dprint("AUTH: " + ("token supplied" if token else "logged in with user/password"))
     return(auth_headers)
 
 def qumulo_get(addr, api):
@@ -92,20 +140,27 @@ def qumulo_get(addr, api):
     good = False
     while not good:
         good = True
+        start = time.time()
         try:
             res = requests.get('https://' + addr + '/api' + api, headers=auth, verify=False, timeout=timeout)
-        except requests.exceptions.ConnectionError:
+        except requests.exceptions.ConnectionError as e:
+            dprint("API_GET: connection error: " + repr(e))
             sys.stderr.write("Connection Error: Retrying..\n")
             time.sleep(5)
             good = False
             continue
+        dresponse("API_GET_RESPONSE: " + api, res, time.time() - start)
         if res.content == b'':
             sys.stderr.write("NULL RESULT[GET]: retrying..\n")
             good = False
             time.sleep(5)
     if res.status_code == 200:
-        dprint("RESULTS: " + str(res.content))
         results = json.loads(res.content.decode('utf-8'))
+        if isinstance(results, dict):
+            dprint("RESULT_KEYS: " + str(list(results.keys())) +
+                   (" ENTRIES: " + str(len(results['entries'])) if 'entries' in results else "") +
+                   (" PAGING: " + str(results['paging']) if 'paging' in results else ""))
+        dprint("RESULTS: " + dtrunc(res.content))
         return(results)
     elif res.status_code == 404:
         return("404")
@@ -114,40 +169,63 @@ def qumulo_get(addr, api):
         sys.stderr.write(str(res.content) + "\n")
         exit(3)
 
-def qumulo_post(addr, api, body):
-    dprint("API_POST: " + api + " BODY: " + json.dumps(body))
-    while True:
+def qumulo_post(addr, api, body, label=""):
+    data = json.dumps(body)
+    desc = api + (" [" + label + "]" if label else "")
+    res = None
+    for attempt in range(1, POST_RETRIES + 1):
+        dprint("API_POST: " + desc + " ATTEMPT: " + str(attempt) + "/" + str(POST_RETRIES) + " ITEMS: " +
+               str(len(body)) + " REQUEST_BYTES: " + str(len(data)) + " BODY: " + dtrunc(data, 1000))
+        start = time.time()
         try:
-            res = requests.post('https://' + addr + '/api' + api, headers=auth, data=json.dumps(body),
+            res = requests.post('https://' + addr + '/api' + api, headers=auth, data=data,
                                 verify=False, timeout=calc_timeout)
         except requests.exceptions.Timeout:
-            sys.stderr.write("\nAPI TIMEOUT: " + api + " took longer than " + str(calc_timeout) + " seconds.\n")
+            dprint("API_POST: timeout after " + "%.1fs" % (time.time() - start))
+            sys.stderr.write("\nAPI TIMEOUT: " + desc + " took longer than " + str(calc_timeout) + " seconds.\n")
             sys.stderr.write("Use -G to skip the group calculations.\n")
             exit(3)
-        except requests.exceptions.ConnectionError:
-            sys.stderr.write("Connection Error: Retrying..\n")
-            time.sleep(5)
+        except requests.exceptions.ConnectionError as e:
+            dprint("API_POST: connection error after " + "%.1fs: " % (time.time() - start) + repr(e))
+            sys.stderr.write("\nConnection Error[POST] " + desc + ": retrying (attempt " + str(attempt) + " of " +
+                             str(POST_RETRIES) + ")..\n")
+            time.sleep(5 * attempt)
             continue
-        if res.content == b'':
-            sys.stderr.write("NULL RESULT[POST]: retrying..\n")
-            time.sleep(5)
-            continue
-        break
-    if res.status_code == 200:
-        dprint("RESULTS: " + str(res.content))
-        return(json.loads(res.content.decode('utf-8')))
-    sys.stderr.write("\nAPI ERROR: " + str(res.status_code) + "\n")
-    sys.stderr.write(str(res.content) + "\n")
+        dresponse("API_POST_RESPONSE:", res, time.time() - start)
+        if res.status_code == 200 and res.content:
+            dprint("RESULTS: " + dtrunc(res.content))
+            try:
+                return(json.loads(res.content.decode('utf-8')))
+            except ValueError:
+                break
+        if res.status_code != 200 and res.status_code not in RETRYABLE_STATUS:
+            break
+        sys.stderr.write("\n" + ("NULL RESULT" if res.status_code == 200 else "HTTP ERROR") + "[POST] " + desc +
+                         ": HTTP " + str(res.status_code) + " " + str(res.reason) + ", retrying (attempt " +
+                         str(attempt) + " of " + str(POST_RETRIES) + ")..\n")
+        time.sleep(5 * attempt)
+    sys.stderr.write("\nAPI ERROR[POST] " + desc + " with " + str(len(body)) + " snapshot IDs: ")
+    if res is None:
+        sys.stderr.write("could not connect.\n")
+    else:
+        sys.stderr.write("HTTP " + str(res.status_code) + " " + str(res.reason) + "\n")
+        sys.stderr.write((dtrunc(res.content, 1000) if res.content else "(empty response body)") + "\n")
+        if res.status_code == 401:
+            sys.stderr.write("The session may have expired, or the user lacks SNAPSHOT_READ.\n")
+    sys.stderr.write("Re-run with -D for details, or use -G to skip the group calculations.\n")
     exit(3)
 
-def reclaimable_bytes(ids):
+def reclaimable_bytes(ids, label=""):
     # Space freed if all of these snapshots were deleted together, including blocks shared
     # between them (which capacity-used-per-snapshot attributes to none of them).
     if not ids:
         return(0)
     key = frozenset(ids)
     if key not in reclaim_cache:
-        res = qumulo_post(qumulo, '/v1/snapshots/calculate-used-capacity', sorted(ids))
+        res = qumulo_post(qumulo, '/v1/snapshots/calculate-used-capacity', sorted(ids), label)
+        if not isinstance(res, dict) or 'bytes' not in res:
+            sys.stderr.write("\nUnexpected response from calculate-used-capacity [" + label + "]: " + dtrunc(str(res), 1000) + "\n")
+            exit(3)
         reclaim_cache[key] = int(res['bytes'])
         if sys.stderr.isatty():
             sys.stderr.write("\rCalculating reclaimable space: " + str(len(reclaim_cache)) + " calculations done")
@@ -159,7 +237,7 @@ def get_token_from_file(file):
         tf = fp.read().strip()
     fp.close()
     t_data = json.loads(tf)
-    dprint(t_data['bearer_token'])
+    dprint("TOKEN_FILE: read token from " + file)
     return(t_data['bearer_token'])
 
 def snap_match(path, plist):
@@ -226,7 +304,7 @@ def write_group_section(writer, title, label, groups):
     for name, members in groups.items():
         del_ids = [m['id'] for m in members if m['deletable']]
         rows.append([name, len(members), len(del_ids), sum(m['size_bytes'] for m in members),
-                     reclaimable_bytes(del_ids)])
+                     reclaimable_bytes(del_ids, label + ": " + str(name))])
     rows.sort(key=lambda r: r[4], reverse=True)
     writer.writerow([])
     writer.writerow([title])
@@ -253,7 +331,7 @@ def write_oldest_section(writer, policy_groups, policy_order):
             done.add(k)
             oldest = deletable[:k]
             writer.writerow([policy, step_label, k, oldest[-1]['timestamp'],
-                             fmt_size(reclaimable_bytes([m['id'] for m in oldest]))])
+                             fmt_size(reclaimable_bytes([m['id'] for m in oldest], "Policy: " + policy + ", oldest " + step_label))])
 
 if __name__ == "__main__":
     DEBUG = False
@@ -328,8 +406,9 @@ if __name__ == "__main__":
             token_file = default_token_file
         if os.path.isfile(token_file):
             token = get_token_from_file(token_file)
+    debug_environment()
     auth = api_login(qumulo, user, password, token)
-    dprint(str(auth))
+    debug_cluster_version()
     snap_sizes = qumulo_get(qumulo, '/v1/snapshots/capacity-used-per-snapshot/')
     for ssize in snap_sizes['entries']:
         snap_size[ssize['id']] = int(ssize['capacity_used_bytes'])
@@ -354,6 +433,12 @@ if __name__ == "__main__":
                 'replication': is_replication, 'policy': s['policy_name'] or "N/A"}
         snap['deletable'] = not snap['locked'] and not snap['replication']
         snaps.append(snap)
+    dprint("SNAPSHOTS: from_api=" + str(len(snap_list['entries'])) + " sizes_from_api=" + str(len(snap_size)) +
+           " in_delete=" + str(in_delete_count) + " in_report=" + str(len(snaps)) +
+           " deletable=" + str(sum(1 for snap in snaps if snap['deletable'])) +
+           " missing_size=" + str(sum(1 for snap in snaps if snap['id'] not in snap_size)) +
+           " policies=" + str(len(set(snap['policy'] for snap in snaps))) +
+           " paths=" + str(len(set(snap['path'] for snap in snaps))))
 
     ofp = open(outfile, "w", newline='') if outfile else sys.stdout
     writer = csv.writer(ofp, lineterminator='\n')
@@ -391,7 +476,7 @@ if __name__ == "__main__":
         writer.writerow(["Summary (" + unit_label + ")"])
         writer.writerow(["Total snapshot capacity on the cluster (all snapshots; should match the UI):", total_bytes])
         writer.writerow(["Reclaimable if every deletable snapshot in this report were deleted:",
-                         fmt_size(reclaimable_bytes(all_deletable))])
+                         fmt_size(reclaimable_bytes(all_deletable, "all deletable snapshots"))])
         writer.writerow(["Sum of per-snapshot sizes (space unique to a single snapshot):",
                          fmt_size(sum(snap['size_bytes'] for snap in snaps))])
         writer.writerow(["Snapshots in report:", len(snaps)])

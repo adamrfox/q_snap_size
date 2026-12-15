@@ -12,7 +12,7 @@ Usage: q_snap_size.py [-hDvrG] [-c user[:password]] [-t token] [-f token_file] [
 -D | --DEBUG : Generated info for debugging
 -v | --verbose : Provides more details in the report
 -r | --exclude-replication : Exclude replication-based snapshots
--G | --no-group-report : Only list individual snapshots (skip the group, oldest-first and summary sections)
+-G | --no-group-report : Skip the group and oldest-first sections (the per-snapshot list and summary are still printed)
 -c | --creds : Specify credentials format is user[:password]
 -t | --token : Specify an access token
 -f | --token-file : Specify is token file [def: .qfds_cred]
@@ -34,7 +34,7 @@ The report is a CSV file with several sections separated by blank lines:
 
 Group figures overlap: data shared between two policies (e.g. a minutes policy and a monthly policy on the same path) is not counted in either policy's figure.  So neither the per-snapshot sizes nor the group figures add up to the cluster total.
 
-Locked and replication snapshots are left out of all reclaimable figures.  The path and -r options apply to every section; -s only filters the per-snapshot list.  Sections 2-5 make one API call per group (a few hundred on a large system); use -G to skip them.
+Locked and replication snapshots are left out of all reclaimable figures.  The path and -r options apply to every section; -s only filters the per-snapshot list.  Sections 2-4 make one API call per group (a few hundred on a large system); use -G to skip them.  With -G the summary is still printed, without the reclaimable figure.
 
 ## Authentication
 

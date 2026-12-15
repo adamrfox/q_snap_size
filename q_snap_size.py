@@ -35,7 +35,7 @@ def usage():
     sys.stderr.write("-D | --DEBUG : Generated info for debugging\n")
     sys.stderr.write("-v | --verbose : Provides more details in the report\n")
     sys.stderr.write("-r | --exclude-replication : Exclude replication-based snapshots\n")
-    sys.stderr.write("-G | --no-group-report : Only list individual snapshots (skip the group, oldest-first and summary sections)\n")
+    sys.stderr.write("-G | --no-group-report : Skip the group and oldest-first sections (the per-snapshot list and summary are still printed)\n")
     sys.stderr.write("-c | --creds : Specify credentials format is user[:password]\n")
     sys.stderr.write("-t | --token : Specify an access token\n")
     sys.stderr.write("-f | --token-file : Specify is token file [def: .qfds_cred]\n")
@@ -466,25 +466,35 @@ if __name__ == "__main__":
         # Section 4: oldest-first deletion within each policy, largest policies first.
         write_oldest_section(writer, policy_groups, [r[0] for r in policy_rows])
 
-        # Section 5: summary and cross-checks.
+    # Section 5: summary and cross-checks.  Printed with -G too; only the reclaimable line needs the group API.
+    total = qumulo_get(qumulo, '/v1/snapshots/total-used-capacity')
+    total_bytes = "N/A" if total == "404" else fmt_size(int(total['bytes']))
+    if GROUP_REPORT:
         all_deletable = [snap['id'] for snap in snaps if snap['deletable']]
-        total = qumulo_get(qumulo, '/v1/snapshots/total-used-capacity')
-        total_bytes = "N/A" if total == "404" else fmt_size(int(total['bytes']))
+        reclaim_all = fmt_size(reclaimable_bytes(all_deletable, "all deletable snapshots"))
         if sys.stderr.isatty():
             sys.stderr.write("\n")
-        writer.writerow([])
-        writer.writerow(["Summary (" + unit_label + ")"])
-        writer.writerow(["Total snapshot capacity on the cluster (all snapshots; should match the UI):", total_bytes])
-        writer.writerow(["Reclaimable if every deletable snapshot in this report were deleted:",
-                         fmt_size(reclaimable_bytes(all_deletable, "all deletable snapshots"))])
-        writer.writerow(["Sum of per-snapshot sizes (space unique to a single snapshot):",
-                         fmt_size(sum(snap['size_bytes'] for snap in snaps))])
-        writer.writerow(["Snapshots in report:", len(snaps)])
-        writer.writerow(["Locked snapshots (not deletable):", sum(1 for snap in snaps if snap['locked'])])
-        writer.writerow(["Replication snapshots (not counted as deletable):",
-                         sum(1 for snap in snaps if snap['replication'] and not snap['locked'])])
-        writer.writerow(["Snapshots already being deleted (not in report; space not yet freed):", in_delete_count])
+    writer.writerow([])
+    writer.writerow(["Summary (" + unit_label + ")"])
+    writer.writerow(["Total snapshot capacity on the cluster (all snapshots; should match the UI):", total_bytes])
+    if GROUP_REPORT:
+        writer.writerow(["Reclaimable if every deletable snapshot in this report were deleted:", reclaim_all])
+    writer.writerow(["Sum of per-snapshot sizes (space unique to a single snapshot):",
+                     fmt_size(sum(snap['size_bytes'] for snap in snaps))])
+    writer.writerow(["Snapshots in report:", len(snaps)])
+    if size > 0:
+        writer.writerow(["Snapshots listed above (at or above the -s size; the sum above includes all snapshots in the report):",
+                         sum(1 for snap in snaps if snap['size_bytes'] >= size)])
+    writer.writerow(["Locked snapshots (not deletable):", sum(1 for snap in snaps if snap['locked'])])
+    writer.writerow(["Replication snapshots (not counted as deletable):",
+                     sum(1 for snap in snaps if snap['replication'] and not snap['locked'])])
+    writer.writerow(["Snapshots already being deleted (not in report; space not yet freed):", in_delete_count])
+    if GROUP_REPORT:
         writer.writerow(["Note: per-snapshot sizes only count data held by that one snapshot. Group figures include data "
                          "shared within the group but not data shared with snapshots outside it. Neither adds up to the total."])
+    else:
+        writer.writerow(["Note: per-snapshot sizes only count data held by that one snapshot. Data shared by two or more "
+                         "snapshots is not counted against any of them, so the sum is normally well below the total. "
+                         "Run without -G to see how much deleting groups of snapshots would free."])
     if outfile:
         ofp.close()

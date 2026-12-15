@@ -23,6 +23,7 @@ SCRIPT_VERSION = "2026-12-15"
 DEBUG_FILE = 'debug.out'
 POST_RETRIES = 3
 API_DIRECT_PORT = 8000
+REPLICATION_NAME = re.compile('[0-9]+_replication_(from|to)_')
 RETRYABLE_STATUS = (429, 502, 503, 504)
 SECRET_PATTERNS = [
     (re.compile(r'(Bearer\s+)[^\s\'",}]+', re.I), r'\1<redacted>'),
@@ -31,11 +32,12 @@ SECRET_PATTERNS = [
 ]
 
 def usage():
-    sys.stderr.write("Usage: q_snap_size.py [-hDvrGW] [-c user[:password]] [-t token] [-f token_file] [-s size] [-u unit] [-o file] qumulo [path] ... [path]\n")
+    sys.stderr.write("Usage: q_snap_size.py [-hDvrGLW] [-c user[:password]] [-t token] [-f token_file] [-s size] [-u unit] [-o file] qumulo [path] ... [path]\n")
     sys.stderr.write("-h | --help : Prints Usage\n")
     sys.stderr.write("-D | --DEBUG : Generated info for debugging\n")
     sys.stderr.write("-v | --verbose : Provides more details in the report\n")
-    sys.stderr.write("-r | --exclude-replication : Exclude replication-based snapshots\n")
+    sys.stderr.write("-r | --exclude-replication : Exclude snapshots created by replication (named *_replication_from_* or *_replication_to_*)\n")
+    sys.stderr.write("-L | --include-locked : Count locked snapshots in the reclaimable figures, i.e. as if their locks were removed\n")
     sys.stderr.write("-G | --no-group-report : Skip the group and oldest-first sections (the per-snapshot list and summary are still printed)\n")
     sys.stderr.write("-c | --creds : Specify credentials format is user[:password]\n")
     sys.stderr.write("-t | --token : Specify an access token\n")
@@ -306,12 +308,34 @@ def convert_to_localtime(time_s):
     cts_local = cts.astimezone(local_tz)
     return(datetime.strftime(cts_local, '%Y-%m-%d %H:%M:%S'))
 
+def owner_names(owners):
+    # The owners of a snapshot (normally replication relationships that still need it), as text.
+    names = []
+    for o in owners:
+        if isinstance(o, dict):
+            names.append("/".join(str(o[k]) for k in ('type', 'id', 'name') if o.get(k) is not None) or json.dumps(o))
+        else:
+            names.append(str(o))
+    return(" ".join(names))
+
 def deletable_status(snap):
+    reasons = []
     if snap['locked']:
-        return("no (locked)")
-    if snap['replication']:
-        return("no (replication)")
+        reasons.append("locked")
+    if snap['held']:
+        reasons.append("held by replication")
+    elif snap['replication']:
+        reasons.append("replication")
+    if reasons:
+        return("no (" + ", ".join(reasons) + ")")
     return("yes")
+
+def counted(snap):
+    # Whether a snapshot is included in the reclaimable figures.  Snapshots that replication created or still
+    # holds are never counted; locked snapshots only with -L.
+    if snap['held'] or snap['replication']:
+        return(False)
+    return(INCLUDE_LOCKED or not snap['locked'])
 
 def group_snaps(snaps, key):
     groups = {}
@@ -322,24 +346,27 @@ def group_snaps(snaps, key):
 def write_group_section(writer, title, label, groups):
     rows = []
     for name, members in groups.items():
-        del_ids = [m['id'] for m in members if m['deletable']]
+        del_ids = [m['id'] for m in members if counted(m)]
         rows.append([name, len(members), len(del_ids), sum(m['size_bytes'] for m in members),
                      reclaimable_bytes(del_ids, label + ": " + str(name))])
     rows.sort(key=lambda r: r[4], reverse=True)
     writer.writerow([])
     writer.writerow([title])
-    writer.writerow([label + ":", "Snapshots:", "Deletable Snapshots:", "Sum of Per-Snapshot Sizes:",
-                     "Reclaimable if All Deletable Deleted:"])
+    writer.writerow([label + ":", "Snapshots:", "Snapshots Counted:", "Sum of Per-Snapshot Sizes:",
+                     "Reclaimable if All Counted Deleted:"])
     for r in rows:
         writer.writerow([r[0], r[1], r[2], fmt_size(r[3]), fmt_size(r[4])])
     return(rows)
 
+def locked_note():
+    return(" - locked snapshots included" if INCLUDE_LOCKED else "")
+
 def write_oldest_section(writer, policy_groups, policy_order):
     writer.writerow([])
-    writer.writerow(["Reclaimable Space if the Oldest Snapshots in Each Policy are Deleted"])
+    writer.writerow(["Reclaimable Space if the Oldest Snapshots in Each Policy are Deleted" + locked_note()])
     writer.writerow(["Policy:", "Delete Oldest:", "Snapshots Deleted:", "Newest Snapshot Deleted:", "Reclaimable:"])
     for policy in policy_order:
-        deletable = sorted([m for m in policy_groups[policy] if m['deletable']], key=lambda m: int(m['id']))
+        deletable = sorted([m for m in policy_groups[policy] if counted(m)], key=lambda m: int(m['id']))
         n = len(deletable)
         if n < 2:
             continue
@@ -369,6 +396,7 @@ if __name__ == "__main__":
     outfile = ""
     paths = []
     REPLICATION_SNAPS = True
+    INCLUDE_LOCKED = False
     snaps = []
     snap_size = {}
     reclaim_cache = {}
@@ -378,9 +406,9 @@ if __name__ == "__main__":
     local_tz = tz.tzlocal()
     utc_tz = tz.tzutc()
 
-    optlist, args = getopt.getopt(sys.argv[1:], 'hDt:f:c:o:rs:vu:GW', ['help', 'DEBUG', 'token=', 'creds=', 'token-file=',
+    optlist, args = getopt.getopt(sys.argv[1:], 'hDt:f:c:o:rs:vu:GWL', ['help', 'DEBUG', 'token=', 'creds=', 'token-file=',
                                                                    'output-file=', 'exclude-replication',
-                                                                    'size=', 'verbose', 'unit=', 'no-group-report', 'web-server'])
+                                                                    'size=', 'verbose', 'unit=', 'no-group-report', 'web-server', 'include-locked'])
     for opt, a in optlist:
         if opt in ['-h', '--help']:
             usage()
@@ -399,6 +427,8 @@ if __name__ == "__main__":
             outfile = a
         if opt in ('-r', '--exclude-replication'):
             REPLICATION_SNAPS = False
+        if opt in ('-L', '--include-locked'):
+            INCLUDE_LOCKED = True
         if opt in ('-G', '--no-group-report'):
             GROUP_REPORT = False
         if opt in ('-s', '--size'):
@@ -441,7 +471,7 @@ if __name__ == "__main__":
         if s['in_delete']:
             in_delete_count += 1
             continue
-        is_replication = bool(re.search('[0-9]+_replication_from_', s['name']))
+        is_replication = bool(REPLICATION_NAME.search(s['name']))
         if not REPLICATION_SNAPS and is_replication:
             continue
         if len(paths) > 0:
@@ -453,22 +483,29 @@ if __name__ == "__main__":
         snap = {'id': s['id'], 'name': s['name'], 'path': s['source_file_path'],
                 'timestamp': convert_to_localtime(s['timestamp']), 'expiration': expiration_time,
                 'size_bytes': snap_size.get(s['id'], 0), 'locked': s['lock_key'] is not None,
-                'replication': is_replication, 'policy': s['policy_name'] or "N/A"}
-        snap['deletable'] = not snap['locked'] and not snap['replication']
+                'replication': is_replication, 'owners': s.get('owners') or [],
+                'policy': s['policy_name'] or "N/A"}
+        snap['held'] = len(snap['owners']) > 0
         snaps.append(snap)
+    held_samples = sorted(set(owner_names(snap['owners']) for snap in snaps if snap['held']))
     dprint("SNAPSHOTS: from_api=" + str(len(snap_list['entries'])) + " sizes_from_api=" + str(len(snap_size)) +
            " in_delete=" + str(in_delete_count) + " in_report=" + str(len(snaps)) +
-           " deletable=" + str(sum(1 for snap in snaps if snap['deletable'])) +
+           " counted=" + str(sum(1 for snap in snaps if counted(snap))) +
+           " locked=" + str(sum(1 for snap in snaps if snap['locked'])) +
+           " held_by_owners=" + str(sum(1 for snap in snaps if snap['held'])) +
+           " replication_by_name=" + str(sum(1 for snap in snaps if snap['replication'])) +
+           " include_locked=" + str(INCLUDE_LOCKED) +
            " missing_size=" + str(sum(1 for snap in snaps if snap['id'] not in snap_size)) +
            " policies=" + str(len(set(snap['policy'] for snap in snaps))) +
            " paths=" + str(len(set(snap['path'] for snap in snaps))))
+    dprint("OWNERS: " + str(len(held_samples)) + " distinct, first 20: " + str(held_samples[:20]))
 
     ofp = open(outfile, "w", newline='') if outfile else sys.stdout
     writer = csv.writer(ofp, lineterminator='\n')
 
     # Section 1: per-snapshot list.  Size is the space freed by deleting ONLY that snapshot.
     if VERBOSE:
-        writer.writerow(["Path:", "Name:", "Size:", "Policy:", "Created:", "Expiration:", "Locked:", "Deletable:"])
+        writer.writerow(["Path:", "Name:", "Size:", "Policy:", "Created:", "Expiration:", "Locked:", "Owners:", "Deletable:"])
     else:
         writer.writerow(["Path:", "Name:", "Size:", "Deletable:"])
     for snap in snaps:
@@ -476,15 +513,17 @@ if __name__ == "__main__":
             continue
         if VERBOSE:
             writer.writerow([snap['path'], snap['name'], fmt_size(snap['size_bytes']), snap['policy'], snap['timestamp'],
-                             snap['expiration'], snap['locked'], deletable_status(snap)])
+                             snap['expiration'], snap['locked'], owner_names(snap['owners']), deletable_status(snap)])
         else:
             writer.writerow([snap['path'], snap['name'], fmt_size(snap['size_bytes']), deletable_status(snap)])
 
     if GROUP_REPORT:
         # Sections 2 & 3: what deleting a whole policy's / path's deletable snapshots would free.
         policy_groups = group_snaps(snaps, 'policy')
-        policy_rows = write_group_section(writer, "Reclaimable Space by Policy (" + unit_label + ")", "Policy", policy_groups)
-        write_group_section(writer, "Reclaimable Space by Path (" + unit_label + ")", "Path", group_snaps(snaps, 'path'))
+        policy_rows = write_group_section(writer, "Reclaimable Space by Policy (" + unit_label + ")" + locked_note(),
+                                          "Policy", policy_groups)
+        write_group_section(writer, "Reclaimable Space by Path (" + unit_label + ")" + locked_note(), "Path",
+                            group_snaps(snaps, 'path'))
 
         # Section 4: oldest-first deletion within each policy, largest policies first.
         write_oldest_section(writer, policy_groups, [r[0] for r in policy_rows])
@@ -493,24 +532,34 @@ if __name__ == "__main__":
     total = qumulo_get(qumulo, '/v1/snapshots/total-used-capacity')
     total_bytes = "N/A" if total == "404" else fmt_size(int(total['bytes']))
     if GROUP_REPORT:
-        all_deletable = [snap['id'] for snap in snaps if snap['deletable']]
-        reclaim_all = fmt_size(reclaimable_bytes(all_deletable, "all deletable snapshots"))
+        all_counted = [snap['id'] for snap in snaps if counted(snap)]
+        reclaim_all = fmt_size(reclaimable_bytes(all_counted, "all counted snapshots"))
         if sys.stderr.isatty():
             sys.stderr.write("\n")
     writer.writerow([])
     writer.writerow(["Summary (" + unit_label + ")"])
     writer.writerow(["Total snapshot capacity on the cluster (all snapshots; should match the UI):", total_bytes])
     if GROUP_REPORT:
-        writer.writerow(["Reclaimable if every deletable snapshot in this report were deleted:", reclaim_all])
+        writer.writerow(["Reclaimable if every counted snapshot in this report were deleted" +
+                         (" (locked snapshots included):" if INCLUDE_LOCKED else " (locked snapshots left out; use -L to include them):"),
+                         reclaim_all])
     writer.writerow(["Sum of per-snapshot sizes (space unique to a single snapshot):",
                      fmt_size(sum(snap['size_bytes'] for snap in snaps))])
     writer.writerow(["Snapshots in report:", len(snaps)])
     if size > 0:
         writer.writerow(["Snapshots listed above (at or above the -s size; the sum above includes all snapshots in the report):",
                          sum(1 for snap in snaps if snap['size_bytes'] >= size)])
-    writer.writerow(["Locked snapshots (not deletable):", sum(1 for snap in snaps if snap['locked'])])
-    writer.writerow(["Replication snapshots (not counted as deletable):",
-                     sum(1 for snap in snaps if snap['replication'] and not snap['locked'])])
+    locked_snaps = [snap for snap in snaps if snap['locked']]
+    held_snaps = [snap for snap in snaps if snap['held']]
+    writer.writerow(["Locked snapshots" + (" (counted with -L; their locks must be removed before they can be deleted):"
+                                           if INCLUDE_LOCKED else " (not counted; use -L to include them):"),
+                     len(locked_snaps)])
+    writer.writerow(["Sum of per-snapshot sizes of locked snapshots:", fmt_size(sum(snap['size_bytes'] for snap in locked_snaps))])
+    writer.writerow(["Snapshots held by replication relationships (not counted):", len(held_snaps)])
+    writer.writerow(["Sum of per-snapshot sizes of snapshots held by replication:",
+                     fmt_size(sum(snap['size_bytes'] for snap in held_snaps))])
+    writer.writerow(["Snapshots created by replication and not held (not counted):",
+                     sum(1 for snap in snaps if snap['replication'] and not snap['held'])])
     writer.writerow(["Snapshots already being deleted (not in report; space not yet freed):", in_delete_count])
     if GROUP_REPORT:
         writer.writerow(["Note: per-snapshot sizes only count data held by that one snapshot. Group figures include data "

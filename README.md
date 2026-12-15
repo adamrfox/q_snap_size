@@ -7,20 +7,34 @@ The script simply requites Pyhon 3.x and the only module that may need to be add
 
 The script is run as follows:
 <pre>
-Usage: q_snap_size.py [-hDvr] [-c user[:password]] [-t token] [-f token_file] [-s size] [-u unit] [-o outfile] qumulo [path] ... [path]
+Usage: q_snap_size.py [-hDvrG] [-c user[:password]] [-t token] [-f token_file] [-s size] [-u unit] [-o outfile] qumulo [path] ... [path]
 -h | --help : Prints Usage
 -D | --DEBUG : Generated info for debugging
 -v | --verbose : Provides more details in the report
 -r | --exclude-replication : Exclude replication-based snapshots
+-G | --no-group-report : Only list individual snapshots (skip the group, oldest-first and summary sections)
 -c | --creds : Specify credentials format is user[:password]
 -t | --token : Specify an access token
 -f | --token-file : Specify is token file [def: .qfds_cred]
--s | --size : Exclude snapshots under a given size
+-s | --size : Exclude snapshots under a given size from the per-snapshot list
 -u | --unit : Specify a unit of size in the report [def: bytes]
 -o | --output-file : Specify an output file for the report [def: stdout]
 qumulo : Name or IP of a Qumulo node
 path ... path : One or more path patterns to include (regex supported), space separated
 </pre>
+
+## Reading the Report
+
+The report is a CSV file with several sections separated by blank lines:
+
+1. **Per-snapshot list.**  The size of each snapshot is the space that would be freed by deleting *only that snapshot*.  Data that is held by two or more snapshots is not counted against any of them, so on systems with frequent or overlapping snapshot policies most snapshots show a small size (often 0) and the column adds up to far less than the snapshot total shown in the Qumulo UI.  The Deletable column flags locked and replication snapshots.
+2. **Reclaimable space by policy** and 3. **by path.**  The space that would be freed by deleting every deletable snapshot in that policy or path together, including data shared among them.  Sorted largest first: this is usually the best place to start when looking for cleanup candidates.
+4. **Oldest-first deletion.**  For each policy, the space freed by deleting its oldest 10%, 25%, 50%, 75% and all deletable snapshots, with the creation time of the newest snapshot deleted at each step.  Use this to judge how much shortening a policy's retention would save.
+5. **Summary.**  The cluster's total snapshot capacity (which should match the UI), the space freed by deleting every deletable snapshot in the report, and counts of locked snapshots, replication snapshots and snapshots already being deleted.
+
+Group figures overlap: data shared between two policies (e.g. a minutes policy and a monthly policy on the same path) is not counted in either policy's figure.  So neither the per-snapshot sizes nor the group figures add up to the cluster total.
+
+Locked and replication snapshots are left out of all reclaimable figures.  The path and -r options apply to every section; -s only filters the per-snapshot list.  Sections 2-5 make one API call per group (a few hundred on a large system); use -G to skip them.
 
 ## Authentication
 

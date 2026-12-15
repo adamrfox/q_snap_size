@@ -7,7 +7,7 @@ The script simply requires Pyhon 3.9 or later. While I think most of the modules
 
 The script is run as follows:
 <pre>
-Usage: q_snap_size.py [-hDvrG] [-c user[:password]] [-t token] [-f token_file] [-s size] [-u unit] [-o outfile] qumulo [path] ... [path]
+Usage: q_snap_size.py [-hDvrGW] [-c user[:password]] [-t token] [-f token_file] [-s size] [-u unit] [-o outfile] qumulo [path] ... [path]
 -h | --help : Prints Usage
 -D | --DEBUG : Generated info for debugging
 -v | --verbose : Provides more details in the report
@@ -19,6 +19,7 @@ Usage: q_snap_size.py [-hDvrG] [-c user[:password]] [-t token] [-f token_file] [
 -s | --size : Exclude snapshots under a given size from the per-snapshot list
 -u | --unit : Specify a unit of size in the report [def: bytes]
 -o | --output-file : Specify an output file for the report [def: stdout]
+-W | --web-server : Connect through the web server on port 443 instead of straight to the API server on port 8000
 qumulo : Name or IP of a Qumulo node
 path ... path : One or more path patterns to include (regex supported), space separated
 </pre>
@@ -35,6 +36,12 @@ The report is a CSV file with several sections separated by blank lines:
 Group figures overlap: data shared between two policies (e.g. a minutes policy and a monthly policy on the same path) is not counted in either policy's figure.  So neither the per-snapshot sizes nor the group figures add up to the cluster total.
 
 Locked and replication snapshots are left out of all reclaimable figures.  The path and -r options apply to every section; -s only filters the per-snapshot list.  Sections 2-4 make one API call per group (a few hundred on a large system); use -G to skip them.  With -G the summary is still printed, without the reclaimable figure.
+
+## Connecting to the Cluster
+
+By default the script connects straight to the cluster's API server on port 8000, the same port `qq` uses, at `https://<node>:8000/v1/...`.  Port 8000 must be reachable from the machine running the script.
+
+If it isn't, use `-W` (`--web-server`) to connect through the cluster's web server on port 443, at `https://<node>/api/v1/...`.  The web server forwards requests to the API server, but gives up on slow requests after about 20 seconds and returns an empty response.  On a cluster with many snapshots the group calculations can take that long, so they may fail with `-W`; use `-G` to skip them in that case.
 
 ## Authentication
 

@@ -22,6 +22,7 @@ OLDEST_STEPS = [10, 25, 50, 75]
 SCRIPT_VERSION = "2026-12-15"
 DEBUG_FILE = 'debug.out'
 POST_RETRIES = 3
+API_DIRECT_PORT = 8000
 RETRYABLE_STATUS = (429, 502, 503, 504)
 SECRET_PATTERNS = [
     (re.compile(r'(Bearer\s+)[^\s\'",}]+', re.I), r'\1<redacted>'),
@@ -30,7 +31,7 @@ SECRET_PATTERNS = [
 ]
 
 def usage():
-    sys.stderr.write("Usage: q_snap_size.py [-hDvrG] [-c user[:password]] [-t token] [-f token_file] [-s size] [-u unit] [-o file] qumulo [path] ... [path]\n")
+    sys.stderr.write("Usage: q_snap_size.py [-hDvrGW] [-c user[:password]] [-t token] [-f token_file] [-s size] [-u unit] [-o file] qumulo [path] ... [path]\n")
     sys.stderr.write("-h | --help : Prints Usage\n")
     sys.stderr.write("-D | --DEBUG : Generated info for debugging\n")
     sys.stderr.write("-v | --verbose : Provides more details in the report\n")
@@ -42,9 +43,23 @@ def usage():
     sys.stderr.write("-s | --size : Exclude snapshots under a given size from the per-snapshot list\n")
     sys.stderr.write('-u | --unit : Specify a unit of size in the report [def: bytes]\n')
     sys.stderr.write("-o | --output-file : Specify an output file for the report [def: stdout]\n")
+    sys.stderr.write("-W | --web-server : Connect through the web server on port 443 instead of straight to the API server on port 8000\n")
     sys.stderr.write("qumulo : Name or IP of a Qumulo node\n")
     sys.stderr.write("path ... path : One or more path patterns to include (regex supported), space separated\n")
     exit(0)
+
+def api_url(addr, api):
+    # By default talk to the API server directly on port 8000, without the /api prefix.  The web server on
+    # 443 forwards /api/... to the API server but gives up on slow requests (e.g. calculate-used-capacity)
+    # after about 20 seconds; -W uses it anyway, for when port 8000 can't be reached.
+    if WEB_SERVER:
+        return('https://' + addr + '/api' + api)
+    return('https://' + addr + ':' + str(API_DIRECT_PORT) + api)
+
+def connect_hint():
+    if WEB_SERVER:
+        return("")
+    return(" If port " + str(API_DIRECT_PORT) + " is blocked from this machine, use -W to connect on port 443.")
 
 def redact(message):
     # Never let tokens or passwords reach debug.out.
@@ -77,7 +92,7 @@ def debug_environment():
     dprint("OPTIONS: " + str([(o, '<redacted>' if o in ('-t', '--token') else
                                (a.split(':', 1)[0] + ':<redacted>' if o in ('-c', '--creds') and ':' in a else a))
                               for o, a in optlist]) + " ARGS: " + str([qumulo] + paths))
-    dprint("SETTINGS: timeout=" + str(timeout) + "s calc_timeout=" + str(calc_timeout) + "s post_retries=" +
+    dprint("SETTINGS: base_url=" + api_url(qumulo, '') + " timeout=" + str(timeout) + "s calc_timeout=" + str(calc_timeout) + "s post_retries=" +
            str(POST_RETRIES) + " group_report=" + str(GROUP_REPORT) + " unit=" + str(rep_unit or 'bytes'))
 
 def debug_cluster_version():
@@ -85,7 +100,7 @@ def debug_cluster_version():
         return
     try:
         start = time.time()
-        res = requests.get('https://' + qumulo + '/api/v1/version', headers=auth, verify=False, timeout=timeout)
+        res = requests.get(api_url(qumulo, '/v1/version'), headers=auth, verify=False, timeout=timeout)
         dresponse("CLUSTER_VERSION:", res, time.time() - start)
         dprint("CLUSTER_VERSION: " + dtrunc(res.content))
     except requests.exceptions.RequestException as e:
@@ -117,8 +132,13 @@ def api_login(qumulo, user, password, token):
             password = getpass.getpass("Password: ")
         payload = {'username': user, 'password': password}
         payload = json.dumps(payload)
-        autht = requests.post('https://' + qumulo + '/api/v1/session/login', headers=headers, data=payload,
-                              verify=False, timeout=timeout)
+        try:
+            autht = requests.post(api_url(qumulo, '/v1/session/login'), headers=headers, data=payload,
+                                  verify=False, timeout=timeout)
+        except requests.exceptions.RequestException as e:
+            dprint("LOGIN: request failed: " + repr(e))
+            sys.stderr.write("ERROR: could not connect to " + api_url(qumulo, '') + "." + connect_hint() + "\n")
+            exit(2)
         dprint("LOGIN: user=" + user + " STATUS: " + str(autht.status_code) + " " + str(autht.reason))
         auth = json.loads(autht.content.decode('utf-8'))
         if autht.ok:
@@ -142,10 +162,10 @@ def qumulo_get(addr, api):
         good = True
         start = time.time()
         try:
-            res = requests.get('https://' + addr + '/api' + api, headers=auth, verify=False, timeout=timeout)
+            res = requests.get(api_url(addr, api), headers=auth, verify=False, timeout=timeout)
         except requests.exceptions.ConnectionError as e:
             dprint("API_GET: connection error: " + repr(e))
-            sys.stderr.write("Connection Error: Retrying..\n")
+            sys.stderr.write("Connection Error: Retrying.." + connect_hint() + "\n")
             time.sleep(5)
             good = False
             continue
@@ -178,7 +198,7 @@ def qumulo_post(addr, api, body, label=""):
                str(len(body)) + " REQUEST_BYTES: " + str(len(data)) + " BODY: " + dtrunc(data, 1000))
         start = time.time()
         try:
-            res = requests.post('https://' + addr + '/api' + api, headers=auth, data=data,
+            res = requests.post(api_url(addr, api), headers=auth, data=data,
                                 verify=False, timeout=calc_timeout)
         except requests.exceptions.Timeout:
             dprint("API_POST: timeout after " + "%.1fs" % (time.time() - start))
@@ -341,6 +361,7 @@ if __name__ == "__main__":
     timeout = 30
     calc_timeout = 600
     token_file = ""
+    WEB_SERVER = False
     token = ""
     user = ""
     password = ""
@@ -357,9 +378,9 @@ if __name__ == "__main__":
     local_tz = tz.tzlocal()
     utc_tz = tz.tzutc()
 
-    optlist, args = getopt.getopt(sys.argv[1:], 'hDt:f:c:o:rs:vu:G', ['help', 'DEBUG', 'token=', 'creds=', 'token-file=',
+    optlist, args = getopt.getopt(sys.argv[1:], 'hDt:f:c:o:rs:vu:GW', ['help', 'DEBUG', 'token=', 'creds=', 'token-file=',
                                                                    'output-file=', 'exclude-replication',
-                                                                    'size=', 'verbose', 'unit=', 'no-group-report'])
+                                                                    'size=', 'verbose', 'unit=', 'no-group-report', 'web-server'])
     for opt, a in optlist:
         if opt in ['-h', '--help']:
             usage()
@@ -392,6 +413,8 @@ if __name__ == "__main__":
                 size = int(a)
         if opt in ('-v', '--verbose'):
             VERBOSE = True
+        if opt in ('-W', '--web-server'):
+            WEB_SERVER = True
         if opt in ('-u', '--unit'):
             rep_unit = a[0].lower()
 
